@@ -1,0 +1,138 @@
+name: build-anisette-016
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "anisette/**"
+      - ".github/workflows/anisette-016.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Xcode / iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version || brew install cmake ninja
+
+      - name: Build MbedTLS v3.6.2 (arm64e static libmbedcrypto)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          git clone --depth 1 --branch v3.6.2 https://github.com/Mbed-TLS/mbedtls.git "$RUNNER_TEMP/mbedtls"
+          cmake -S "$RUNNER_TEMP/mbedtls" -B "$RUNNER_TEMP/mbedtls-build" \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-Os" \
+            -DENABLE_TESTING=OFF \
+            -DENABLE_PROGRAMS=OFF \
+            -DMBEDTLS_FATAL_WARNINGS=OFF
+          cmake --build "$RUNNER_TEMP/mbedtls-build" --target mbedcrypto -j"$(sysctl -n hw.ncpu)"
+          ls -lh "$RUNNER_TEMP/mbedtls-build/library/libmbedcrypto.a"
+
+      - name: Build apple-auth v0.1.6 + store-v1-md patch (arm64e static lib)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          git clone --depth 1 --branch v0.1.6 https://github.com/apple-auth/apple-auth.git "$RUNNER_TEMP/apple-auth"
+          git -C "$RUNNER_TEMP/apple-auth" apply "$GITHUB_WORKSPACE/anisette/apple-auth-store-v1-md.patch"
+          cat "$RUNNER_TEMP/apple-auth/CMakeLists.txt" | head -n 80
+          mkdir -p "$RUNNER_TEMP/aa_inc/apple_auth"
+          cmake -S "$RUNNER_TEMP/apple-auth" -B "$RUNNER_TEMP/apple-auth-build" \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$SDK" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64e \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_FLAGS="-Os" \
+            -DAPPLE_AUTH_BUILD_TESTS=OFF \
+            -DAPPLE_AUTH_BUILD_EXAMPLES=OFF \
+            -DAPPLE_AUTH_BUILD_SHARED=OFF \
+            -DMbedTLS_ROOT="$RUNNER_TEMP/mbedtls" \
+            -DMBEDTLS_INCLUDE_DIRS="$RUNNER_TEMP/mbedtls/include" \
+            -DMBEDTLS_LIBRARY="$RUNNER_TEMP/mbedtls-build/library/libmbedcrypto.a" \
+            -DAPPLE_AUTH_WITH_MBEDTLS=ON \
+            || true
+          if [ -f "$RUNNER_TEMP/apple-auth-build/CMakeCache.txt" ]; then
+            cmake --build "$RUNNER_TEMP/apple-auth-build" -j"$(sysctl -n hw.ncpu)" || true
+          fi
+          find "$RUNNER_TEMP/apple-auth-build" -maxdepth 4 \( -name "*.a" -o -name "*.hpp" \) || true
+          # Also compile direct fallback static lib if CMake didn't emit libapple_auth_adi.a
+          AA_LIB=$(find "$RUNNER_TEMP/apple-auth-build" -name "libapple_auth*.a" | head -n 1 || true)
+          if [ -z "$AA_LIB" ]; then
+            echo "Building apple-auth ADI objects directly..."
+            mkdir -p "$RUNNER_TEMP/aa_obj"
+            OBJS=""
+            for src in $(find "$RUNNER_TEMP/apple-auth/src" -name "*.cpp" | sort); do
+              base=$(echo "$src" | sed 's|/|_|g').o
+              xcrun --sdk iphoneos clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+                -std=c++20 -Os \
+                -I"$RUNNER_TEMP/apple-auth/include" \
+                -I"$RUNNER_TEMP/apple-auth/src" \
+                -I"$RUNNER_TEMP/mbedtls/include" \
+                -c "$src" -o "$RUNNER_TEMP/aa_obj/$base"
+              OBJS="$OBJS $RUNNER_TEMP/aa_obj/$base"
+            done
+            xcrun ar rcs "$RUNNER_TEMP/libapple_auth_adi_arm64e.a" $OBJS
+          else
+            cp "$AA_LIB" "$RUNNER_TEMP/libapple_auth_adi_arm64e.a"
+          fi
+          ls -lh "$RUNNER_TEMP/libapple_auth_adi_arm64e.a"
+
+      - name: Build arm64e redwood_anisetted (apple-auth v0.1.6)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+            -std=c++20 -Os -fobjc-arc -Wall -Wextra \
+            -I"$GITHUB_WORKSPACE/anisette" \
+            -I"$RUNNER_TEMP/apple-auth/include" \
+            -I"$RUNNER_TEMP/aa_inc" \
+            -I"$RUNNER_TEMP/mbedtls/include" \
+            "$GITHUB_WORKSPACE/anisette/redwood_anisetted.mm" \
+            "$GITHUB_WORKSPACE/anisette/redwood_fp_enroll.cpp" \
+            "$RUNNER_TEMP/libapple_auth_adi_arm64e.a" \
+            "$RUNNER_TEMP/mbedtls-build/library/libmbedcrypto.a" \
+            -framework Foundation -framework Security \
+            -o redwood_anisetted
+          codesign -f -s - redwood_anisetted
+          codesign -v redwood_anisetted
+          file redwood_anisetted
+          otool -l redwood_anisetted | grep -E "LC_DYLD_CHAINED_FIXUPS|LC_DYLD_EXPORTS_TRIE|LC_DYLD_INFO|LC_CODE_SIGNATURE"
+          sha256sum redwood_anisetted
+
+      - name: Build arm64e libannibale-store26.dylib (inject_store26.m tip f8cc663)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra \
+            -install_name /annibale/lib/libannibale-store26.dylib \
+            -framework Foundation -framework CoreFoundation -framework Security -lobjc \
+            "$GITHUB_WORKSPACE/anisette/inject_store26.m" \
+            -o libannibale-store26.dylib
+          codesign -f -s - libannibale-store26.dylib
+          codesign -v libannibale-store26.dylib
+          file libannibale-store26.dylib
+          otool -l libannibale-store26.dylib | grep -E "LC_DYLD_CHAINED_FIXUPS|LC_DYLD_EXPORTS_TRIE|LC_DYLD_INFO|LC_CODE_SIGNATURE"
+          sha256sum libannibale-store26.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redwood-anisetted-016
+          path: redwood_anisetted
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store26-dylib-016
+          path: libannibale-store26.dylib
