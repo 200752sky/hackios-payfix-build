@@ -45,48 +45,50 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           git clone --depth 1 --branch v0.1.6 https://github.com/apple-auth/apple-auth.git "$RUNNER_TEMP/apple-auth"
           git -C "$RUNNER_TEMP/apple-auth" apply "$GITHUB_WORKSPACE/anisette/apple-auth-store-v1-md.patch"
-          cat "$RUNNER_TEMP/apple-auth/CMakeLists.txt" | head -n 80
-          mkdir -p "$RUNNER_TEMP/aa_inc/apple_auth"
-          cmake -S "$RUNNER_TEMP/apple-auth" -B "$RUNNER_TEMP/apple-auth-build" \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_SYSROOT="$SDK" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64e \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_STANDARD=20 \
-            -DCMAKE_CXX_FLAGS="-Os" \
-            -DAPPLE_AUTH_BUILD_TESTS=OFF \
-            -DAPPLE_AUTH_BUILD_EXAMPLES=OFF \
-            -DAPPLE_AUTH_BUILD_SHARED=OFF \
-            -DMbedTLS_ROOT="$RUNNER_TEMP/mbedtls" \
-            -DMBEDTLS_INCLUDE_DIRS="$RUNNER_TEMP/mbedtls/include" \
-            -DMBEDTLS_LIBRARY="$RUNNER_TEMP/mbedtls-build/library/libmbedcrypto.a" \
-            -DAPPLE_AUTH_WITH_MBEDTLS=ON \
-            || true
-          if [ -f "$RUNNER_TEMP/apple-auth-build/CMakeCache.txt" ]; then
-            cmake --build "$RUNNER_TEMP/apple-auth-build" -j"$(sysctl -n hw.ncpu)" || true
-          fi
-          find "$RUNNER_TEMP/apple-auth-build" -maxdepth 4 \( -name "*.a" -o -name "*.hpp" \) || true
-          # Also compile direct fallback static lib if CMake didn't emit libapple_auth_adi.a
-          AA_LIB=$(find "$RUNNER_TEMP/apple-auth-build" -name "libapple_auth*.a" | head -n 1 || true)
-          if [ -z "$AA_LIB" ]; then
-            echo "Building apple-auth ADI objects directly..."
-            mkdir -p "$RUNNER_TEMP/aa_obj"
-            OBJS=""
-            for src in $(find "$RUNNER_TEMP/apple-auth/src" -name "*.cpp" | sort); do
-              base=$(echo "$src" | sed 's|/|_|g').o
-              xcrun --sdk iphoneos clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
-                -std=c++20 -Os \
-                -I"$RUNNER_TEMP/apple-auth/include" \
-                -I"$RUNNER_TEMP/apple-auth/src" \
-                -I"$RUNNER_TEMP/mbedtls/include" \
-                -c "$src" -o "$RUNNER_TEMP/aa_obj/$base"
-              OBJS="$OBJS $RUNNER_TEMP/aa_obj/$base"
-            done
-            xcrun ar rcs "$RUNNER_TEMP/libapple_auth_adi_arm64e.a" $OBJS
-          else
-            cp "$AA_LIB" "$RUNNER_TEMP/libapple_auth_adi_arm64e.a"
-          fi
+          mkdir -p "$RUNNER_TEMP/aa_inc/apple_auth" "$RUNNER_TEMP/aa_obj"
+          cat > "$RUNNER_TEMP/aa_inc/apple_auth/export.h" << 'EOF'
+          #pragma once
+          #define APPLE_AUTH_EXPORT
+          #define APPLE_AUTH_NO_EXPORT
+          #define APPLE_AUTH_DEPRECATED __attribute__((__deprecated__))
+          #define APPLE_AUTH_DEPRECATED_EXPORT APPLE_AUTH_DEPRECATED
+          #define APPLE_AUTH_DEPRECATED_NO_EXPORT APPLE_AUTH_DEPRECATED
+          #define APPLE_AUTH_STATIC_DEFINE
+          EOF
+          SRCS=(
+            src/adi/core.cpp
+            src/adi/key_derivation.cpp
+            src/adi/file_key/mutation.cpp
+            src/adi/state.cpp
+            src/adi/otp.cpp
+            src/adi/mac.cpp
+            src/adi/android.cpp
+            src/adi/ios.cpp
+            src/adi/parameters.cpp
+            src/adi/provisioning.cpp
+            src/adi/provisioning/mixer.cpp
+            src/adi/provisioning/seed.cpp
+            src/api/c_api.cpp
+            src/crypto/crypto.cpp
+            src/crypto/session_crypto.cpp
+            src/crypto/srp.cpp
+            src/sap/session.cpp
+            src/sap/certificate.cpp
+            src/store/core.cpp
+          )
+          OBJS=()
+          for rel in "${SRCS[@]}"; do
+            obj="$RUNNER_TEMP/aa_obj/$(echo "$rel" | tr '/' '_').o"
+            xcrun --sdk iphoneos clang++ -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+              -std=c++20 -Os \
+              -I"$RUNNER_TEMP/apple-auth/include" \
+              -I"$RUNNER_TEMP/aa_inc" \
+              -I"$RUNNER_TEMP/apple-auth/src" \
+              -I"$RUNNER_TEMP/mbedtls/include" \
+              -c "$RUNNER_TEMP/apple-auth/$rel" -o "$obj"
+            OBJS+=("$obj")
+          done
+          xcrun ar rcs "$RUNNER_TEMP/libapple_auth_adi_arm64e.a" "${OBJS[@]}"
           ls -lh "$RUNNER_TEMP/libapple_auth_adi_arm64e.a"
 
       - name: Build arm64e redwood_anisetted (apple-auth v0.1.6)
