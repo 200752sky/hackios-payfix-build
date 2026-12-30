@@ -64,8 +64,8 @@ static void write_json_response(NSString *reqId, NSString *action, NSString *pas
     }
     prompt_log("req=%s response=%s (%s)\n",
                reqId.UTF8String,
-               (action ?: "cancel").UTF8String,
-               (reason ?: "ok").UTF8String);
+               (action ?: @"cancel").UTF8String,
+               (reason ?: @"ok").UTF8String);
 }
 
 static void reset_active_state(void) {
