@@ -27,7 +27,7 @@ static const void *kDialogMetaKey = &kDialogMetaKey;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSDictionary *g_last_dialog_meta = nil;
 static double g_last_dialog_ts = 0.0;
-static NSDictionary *g_last_acct_info = nil; /* @{ @"username": ..., @"altDSID": ..., @"dsid": ... } */
+static NSDictionary *g_last_acct_info = nil;
 
 static IMP orig_encode_request = NULL;
 static IMP orig_finance_init = NULL;
@@ -45,7 +45,7 @@ static dispatch_queue_t g_async_queue = nil;
 static void plog(NSString *msg) {
     if (!msg.length) return;
     const char *proc = getprogname() ?: "?";
-    NSString *line = [NSString stringWithFormat:@"payfix-v3[%s]: %@\n", proc, msg];
+    NSString *line = [NSString stringWithFormat:@"payfix-v4[%s]: %@\n", proc, msg];
     const char *s = line.UTF8String;
     if (!s) return;
     size_t len = strlen(s);
@@ -83,6 +83,20 @@ static NSString *str_prop(id obj, NSString *selName) {
     return nil;
 }
 
+static id obj_prop(id obj, NSString *selName) {
+    if (!obj) return nil;
+    SEL sel = NSSelectorFromString(selName);
+    if (![obj respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static BOOL bool_prop(id obj, NSString *selName) {
+    if (!obj) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    if (![obj respondsToSelector:sel]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
 static NSDictionary *extract_account_info(id acct) {
     if (!acct) return nil;
     NSString *uname = str_prop(acct, @"username")
@@ -101,21 +115,14 @@ static NSDictionary *extract_account_info(id acct) {
 
 static NSDictionary *resolve_account_info(id sheetTask, id purchaseInfo, id taskInfo) {
     NSMutableArray *candidates = [NSMutableArray array];
-    /* 1. Highest priority: AMSPaymentSheetTask.request.account */
-    if (sheetTask && [sheetTask respondsToSelector:NSSelectorFromString(@"request")]) {
-        id req = ((id (*)(id, SEL))objc_msgSend)(sheetTask, NSSelectorFromString(@"request"));
-        if (req && [req respondsToSelector:NSSelectorFromString(@"account")]) {
-            id a = ((id (*)(id, SEL))objc_msgSend)(req, NSSelectorFromString(@"account"));
-            if (a) [candidates addObject:a];
-        }
-    }
-    /* 2. purchaseInfo / taskInfo */
+    id req = obj_prop(sheetTask, @"request");
+    id reqAcct = obj_prop(req, @"account");
+    if (reqAcct) [candidates addObject:reqAcct];
+
     for (id obj in @[purchaseInfo ?: [NSNull null], taskInfo ?: [NSNull null]]) {
         if (obj == [NSNull null]) continue;
-        if ([obj respondsToSelector:NSSelectorFromString(@"account")]) {
-            id acct = ((id (*)(id, SEL))objc_msgSend)(obj, NSSelectorFromString(@"account"));
-            if (acct) [candidates addObject:acct];
-        }
+        id acct = obj_prop(obj, @"account");
+        if (acct) [candidates addObject:acct];
         [candidates addObject:obj];
     }
     for (id target in candidates) {
@@ -123,13 +130,11 @@ static NSDictionary *resolve_account_info(id sheetTask, id purchaseInfo, id task
         if (info[@"username"]) return info;
     }
 
-    /* 3. Cached account from encodeRequest */
     pthread_mutex_lock(&g_state_mu);
     NSDictionary *cached = g_last_acct_info;
     pthread_mutex_unlock(&g_state_mu);
     if (cached[@"username"]) return cached;
 
-    /* 4. ACAccountStore: ALWAYS prefer active iTunesStore account over AppleAccount! */
     dlopen("/System/Library/Frameworks/Accounts.framework/Accounts", RTLD_LAZY);
     Class storeCls = NSClassFromString(@"ACAccountStore");
     if (storeCls && [storeCls respondsToSelector:NSSelectorFromString(@"defaultStore")]) {
@@ -146,11 +151,7 @@ static NSDictionary *resolve_account_info(id sheetTask, id purchaseInfo, id task
             for (id acct in accts) {
                 NSDictionary *info = extract_account_info(acct);
                 if (!info[@"username"]) continue;
-                BOOL isActive = NO;
-                if ([acct respondsToSelector:NSSelectorFromString(@"isActive")]) {
-                    isActive = ((BOOL (*)(id, SEL))objc_msgSend)(acct, NSSelectorFromString(@"isActive"));
-                }
-                if (isActive) return info;
+                if (bool_prop(acct, @"isActive")) return info;
                 if (!fallback) fallback = info;
             }
             if (fallback) return fallback;
@@ -170,13 +171,9 @@ static NSString *clean_dialog_text(id rawObj, NSString *appleID) {
     s = [s stringByReplacingOccurrencesOfString:@"%appleId%" withString:acct];
     s = [s stringByReplacingOccurrencesOfString:@"%appleID%" withString:acct];
     NSRegularExpression *reDouble = [NSRegularExpression regularExpressionWithPattern:@"%%image_[^%]*%%" options:0 error:nil];
-    if (reDouble) {
-        s = [reDouble stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
-    }
+    if (reDouble) s = [reDouble stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
     NSRegularExpression *reSingle = [NSRegularExpression regularExpressionWithPattern:@"%image_[^%]*%" options:0 error:nil];
-    if (reSingle) {
-        s = [reSingle stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
-    }
+    if (reSingle) s = [reSingle stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
@@ -250,93 +247,114 @@ static void finish_promise_with_nserror(id promise, NSError *err) {
     }
 }
 
-static id build_fallback_sheet_result(NSDictionary *akResults) {
+static id build_sheet_result(id state, NSDictionary *akResults) {
     Class resCls = NSClassFromString(@"AMSPaymentSheetResult");
     if (!resCls) return nil;
     id res = [[resCls alloc] init];
     if (!res) return nil;
-    NSString *pet = nil;
-    for (NSString *k in @[@"AKPasswordEquivalentToken", @"AKAuthenticationPasswordEquivalentToken", @"passwordEquivalentToken"]) {
-        id v = akResults[k];
-        if ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) {
-            pet = (NSString *)v;
-            break;
+
+    NSString *pet = str_prop(state, @"passwordEquivalentToken");
+    if (!pet.length) {
+        for (NSString *k in @[@"AKPasswordEquivalentToken", @"AKAuthenticationPasswordEquivalentToken", @"AKPassword", @"AKRawPassword"]) {
+            id v = akResults[k];
+            if ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) {
+                pet = (NSString *)v;
+                break;
+            }
         }
     }
-    if (!pet) {
-        for (id k in akResults) {
-            if ([k isKindOfClass:[NSString class]] &&
-                [(NSString *)k rangeOfString:@"PasswordEquivalent" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+    if (pet.length && [res respondsToSelector:NSSelectorFromString(@"setPasswordEquivalentToken:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setPasswordEquivalentToken:"), pet);
+    }
+    id sig = obj_prop(state, @"signatureResult");
+    if (sig && [res respondsToSelector:NSSelectorFromString(@"setSignatureResult:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setSignatureResult:"), sig);
+    }
+    id ptok = obj_prop(state, @"paymentToken");
+    if (ptok && [res respondsToSelector:NSSelectorFromString(@"setPaymentToken:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setPaymentToken:"), ptok);
+    }
+    id delTok = obj_prop(state, @"delegateAuthenticateToken");
+    if (delTok && [res respondsToSelector:NSSelectorFromString(@"setDelegateAuthenticateToken:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setDelegateAuthenticateToken:"), delTok);
+    }
+    plog([NSString stringWithFormat:@"built AMSPaymentSheetResult hasPET=%d hasSig=%d hasPTok=%d hasDel=%d",
+          pet.length > 0, sig != nil, ptok != nil, delTok != nil]);
+    return res;
+}
+
+static void complete_payment_sheet_after_auth(NSString *reqId, id strongTask, NSDictionary *akResults) {
+    id state = obj_prop(strongTask, @"state");
+    id psPromise = obj_prop(strongTask, @"paymentSheetPromise");
+    BOOL didAuth = bool_prop(state, @"didAuthorizePayment");
+    BOOL hasStatePET = str_prop(state, @"passwordEquivalentToken").length > 0;
+    BOOL hasStateSig = obj_prop(state, @"signatureResult") != nil;
+    id stateErr = obj_prop(state, @"error");
+    BOOL finishedBefore = bool_prop(psPromise, @"isFinished");
+
+    plog([NSString stringWithFormat:@"req=%@ post-auth state=%s didAuth=%d statePET=%d stateSig=%d stateErr=%@ psPromise=%p finished=%d",
+          reqId, state ? class_getName(object_getClass(state)) : "(nil)",
+          didAuth, hasStatePET, hasStateSig,
+          stateErr ? [stateErr description] : @"nil",
+          (__bridge void *)psPromise, finishedBefore]);
+
+    /* Ensure state reflects successful authorization before triggering didFinish so AMS does not treat it as cancel. */
+    if (state) {
+        if (!didAuth && [state respondsToSelector:NSSelectorFromString(@"setDidAuthorizePayment:")]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(state, NSSelectorFromString(@"setDidAuthorizePayment:"), YES);
+            didAuth = YES;
+            plog([NSString stringWithFormat:@"req=%@ set state.didAuthorizePayment=YES", reqId]);
+        }
+        if (!hasStatePET && [state respondsToSelector:NSSelectorFromString(@"setPasswordEquivalentToken:")]) {
+            for (NSString *k in @[@"AKPasswordEquivalentToken", @"AKAuthenticationPasswordEquivalentToken", @"AKPassword", @"AKRawPassword"]) {
                 id v = akResults[k];
                 if ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) {
-                    pet = (NSString *)v;
+                    ((void (*)(id, SEL, id))objc_msgSend)(state, NSSelectorFromString(@"setPasswordEquivalentToken:"), v);
+                    hasStatePET = YES;
+                    plog([NSString stringWithFormat:@"req=%@ populated state.passwordEquivalentToken from %@", reqId, k]);
                     break;
                 }
             }
         }
     }
-    if (pet && [res respondsToSelector:NSSelectorFromString(@"setPasswordEquivalentToken:")]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setPasswordEquivalentToken:"), pet);
-        plog([NSString stringWithFormat:@"built fallback AMSPaymentSheetResult with PET (len=%lu)", (unsigned long)pet.length]);
-        return res;
-    }
-    return nil;
-}
 
-static void bridge_promise(NSString *reqId, id srcPromise, id dstPromise, NSDictionary *akResults) {
-    if (!dstPromise) return;
-    if (!srcPromise) {
-        id fb = build_fallback_sheet_result(akResults);
-        if (fb && [dstPromise respondsToSelector:NSSelectorFromString(@"finishWithResult:")]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(dstPromise, NSSelectorFromString(@"finishWithResult:"), fb);
-            return;
-        }
-        plog([NSString stringWithFormat:@"req=%@ authPromise nil and no fallback PET", reqId]);
-        finish_promise_with_error(dstPromise, kAMSErrorAuthFailed, @"Authorization returned no promise");
-        return;
+    /* 1. Trigger stock dismissal completion handler (which reads self.state and resolves self.paymentSheetPromise!) */
+    if (!finishedBefore && orig_did_finish) {
+        plog([NSString stringWithFormat:@"req=%@ invoking orig paymentAuthorizationControllerDidFinish:", reqId]);
+        ((void (*)(id, SEL, id))orig_did_finish)(strongTask, NSSelectorFromString(@"paymentAuthorizationControllerDidFinish:"), nil);
+        usleep(250000);
     }
-    SEL addFinishSel = NSSelectorFromString(@"addFinishBlock:");
-    if ([srcPromise respondsToSelector:addFinishSel]) {
-        plog([NSString stringWithFormat:@"req=%@ bridging promise class=%s", reqId, class_getName(object_getClass(srcPromise))]);
-        void (^cb)(id, NSError *) = ^(id result, NSError *error) {
-            if (error) {
-                plog([NSString stringWithFormat:@"req=%@ authPromise failed domain=%@ code=%ld desc=%@",
-                      reqId, error.domain ?: @"(nil)", (long)error.code, error.localizedDescription ?: @""]);
-                id fb = build_fallback_sheet_result(akResults);
-                if (fb && [dstPromise respondsToSelector:NSSelectorFromString(@"finishWithResult:")]) {
-                    plog([NSString stringWithFormat:@"req=%@ using fallback AMSPaymentSheetResult after authPromise error", reqId]);
-                    ((void (*)(id, SEL, id))objc_msgSend)(dstPromise, NSSelectorFromString(@"finishWithResult:"), fb);
-                    return;
-                }
-                finish_promise_with_nserror(dstPromise, error);
-            } else {
-                plog([NSString stringWithFormat:@"req=%@ authPromise succeeded resultClass=%s",
-                      reqId, result ? class_getName(object_getClass(result)) : "(nil)"]);
-                SEL finResSel = NSSelectorFromString(@"finishWithResult:");
-                if ([dstPromise respondsToSelector:finResSel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(dstPromise, finResSel, result);
-                }
-            }
-        };
-        ((void (*)(id, SEL, id))objc_msgSend)(srcPromise, addFinishSel, cb);
-    } else {
-        plog([NSString stringWithFormat:@"req=%@ authPromise direct object class=%s",
-              reqId, class_getName(object_getClass(srcPromise))]);
-        SEL finResSel = NSSelectorFromString(@"finishWithResult:");
-        if ([dstPromise respondsToSelector:finResSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(dstPromise, finResSel, srcPromise);
+
+    BOOL finishedAfterDid = bool_prop(psPromise, @"isFinished");
+    plog([NSString stringWithFormat:@"req=%@ after orig_did_finish psPromise finished=%d", reqId, finishedAfterDid]);
+
+    /* 2. If still not finished, try _didDismissPaymentAuthorizationController: */
+    if (!finishedAfterDid && [strongTask respondsToSelector:NSSelectorFromString(@"_didDismissPaymentAuthorizationController:")]) {
+        plog([NSString stringWithFormat:@"req=%@ invoking _didDismissPaymentAuthorizationController:", reqId]);
+        ((void (*)(id, SEL, id))objc_msgSend)(strongTask, NSSelectorFromString(@"_didDismissPaymentAuthorizationController:"), nil);
+        usleep(250000);
+    }
+
+    BOOL finishedAfterDismiss = bool_prop(psPromise, @"isFinished");
+    plog([NSString stringWithFormat:@"req=%@ after _didDismiss psPromise finished=%d", reqId, finishedAfterDismiss]);
+
+    /* 3. Final guarantee: if paymentSheetPromise is STILL pending, build AMSPaymentSheetResult directly and finish it! */
+    if (!finishedAfterDismiss && psPromise) {
+        id sheetRes = build_sheet_result(state, akResults);
+        if (sheetRes && [psPromise respondsToSelector:NSSelectorFromString(@"finishWithResult:")]) {
+            plog([NSString stringWithFormat:@"req=%@ finishing psPromise directly with AMSPaymentSheetResult", reqId]);
+            ((void (*)(id, SEL, id))objc_msgSend)(psPromise, NSSelectorFromString(@"finishWithResult:"), sheetRes);
+        } else {
+            plog([NSString stringWithFormat:@"req=%@ failed to construct AMSPaymentSheetResult", reqId]);
+            finish_promise_with_error(psPromise, kAMSErrorAuthFailed, @"Failed to build payment sheet result");
         }
     }
 }
 
 static id hook_encode_request(id self, SEL _cmd) {
-    id info = nil;
-    if ([self respondsToSelector:NSSelectorFromString(@"purchaseInfo")]) {
-        info = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"purchaseInfo"));
-    }
+    id info = obj_prop(self, @"purchaseInfo");
     if (info) {
-        id acct = [info respondsToSelector:NSSelectorFromString(@"account")]
-            ? ((id (*)(id, SEL))objc_msgSend)(info, NSSelectorFromString(@"account")) : nil;
+        id acct = obj_prop(info, @"account");
         NSDictionary *ai = extract_account_info(acct ?: info);
         if (ai[@"username"]) {
             pthread_mutex_lock(&g_state_mu);
@@ -346,10 +364,7 @@ static id hook_encode_request(id self, SEL _cmd) {
         plog([NSString stringWithFormat:@"encodeRequest captured acct=%d has_alt=%d has_dsid=%d",
               ai[@"username"] != nil, ai[@"altDSID"] != nil, ai[@"dsid"] != nil]);
     }
-    if (orig_encode_request) {
-        return ((id (*)(id, SEL))orig_encode_request)(self, _cmd);
-    }
-    return nil;
+    return orig_encode_request ? ((id (*)(id, SEL))orig_encode_request)(self, _cmd) : nil;
 }
 
 typedef __attribute__((ns_returns_retained)) id (*finance_init_fn)(__attribute__((ns_consumed)) id, SEL, id, BOOL, BOOL, BOOL, id);
@@ -388,12 +403,9 @@ static id hook_finance_init(__attribute__((ns_consumed)) id self, SEL _cmd, id d
         : nil;
     if (ret && meta) {
         objc_setAssociatedObject(ret, kDialogMetaKey, meta, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        /* Attach directly to paymentSheetRequest (which becomes AMSPaymentSheetTask.request!) */
-        if ([ret respondsToSelector:NSSelectorFromString(@"paymentSheetRequest")]) {
-            id psReq = ((id (*)(id, SEL))objc_msgSend)(ret, NSSelectorFromString(@"paymentSheetRequest"));
-            if (psReq) {
-                objc_setAssociatedObject(psReq, kDialogMetaKey, meta, OBJC_ASSOCIATION_COPY_NONATOMIC);
-            }
+        id psReq = obj_prop(ret, @"paymentSheetRequest");
+        if (psReq) {
+            objc_setAssociatedObject(psReq, kDialogMetaKey, meta, OBJC_ASSOCIATION_COPY_NONATOMIC);
         }
         pthread_mutex_lock(&g_state_mu);
         g_last_dialog_meta = [meta copy];
@@ -403,34 +415,31 @@ static id hook_finance_init(__attribute__((ns_consumed)) id self, SEL _cmd, id d
     return ret;
 }
 
-static void hook_finance_perform(id self, SEL _cmd, id taskInfo, id completion) {
+static void hook_finance_perform(id self, SEL _cmd, id taskInfo, void (^completion)(id, NSError *)) {
     plog(@"AMSFinancePaymentSheetResponse._performPaymentSheetWithTaskInfo: entered");
+    void (^wrapped)(id, NSError *) = ^(id action, NSError *err) {
+        plog([NSString stringWithFormat:@"AMSFinancePaymentSheetResponse completed action=%s err=%@:%ld desc=%@",
+              action ? class_getName(object_getClass(action)) : "(nil)",
+              err.domain ?: @"nil", (long)err.code, err.localizedDescription ?: @""]);
+        if (completion) completion(action, err);
+    };
     if (orig_finance_perform) {
-        ((void (*)(id, SEL, id, id))orig_finance_perform)(self, _cmd, taskInfo, completion);
+        ((void (*)(id, SEL, id, id))orig_finance_perform)(self, _cmd, taskInfo, wrapped);
     }
 }
 
 __attribute__((ns_returns_retained))
 static id hook_dialog_init(__attribute__((ns_consumed)) id self, SEL _cmd, id dict, NSInteger kind, id taskInfo) {
-    id patched = dict;
     if ([dict isKindOfClass:[NSDictionary class]]) {
         NSDictionary *d = (NSDictionary *)dict;
         NSDictionary *dialog = [d[@"dialog"] isKindOfClass:[NSDictionary class]] ? d[@"dialog"] : nil;
         NSString *msg = [dialog[@"message"] isKindOfClass:[NSString class]] ? dialog[@"message"] : @"";
-        NSString *expl = [dialog[@"explanation"] isKindOfClass:[NSString class]] ? dialog[@"explanation"] : @"";
-        NSString *combined = [NSString stringWithFormat:@"%@ %@", msg, expl];
-        BOOL isPwPolicy =
-            [combined localizedCaseInsensitiveContainsString:@"additional purchases"] ||
-            [combined localizedCaseInsensitiveContainsString:@"Require password"] ||
-            [combined containsString:@"额外的购买"] ||
-            [combined containsString:@"15 分钟"] ||
-            [combined localizedCaseInsensitiveContainsString:@"15 Minutes"];
-        if (isPwPolicy && dialog) {
-            plog([NSString stringWithFormat:@"password policy dialog detected: %@", msg]);
+        if (msg.length) {
+            plog([NSString stringWithFormat:@"AMSFinanceDialogResponse kind=%ld msg=%@", (long)kind, msg]);
         }
     }
     return orig_dialog_init
-        ? ((dialog_init_fn)orig_dialog_init)(self, _cmd, patched, kind, taskInfo)
+        ? ((dialog_init_fn)orig_dialog_init)(self, _cmd, dict, kind, taskInfo)
         : nil;
 }
 
@@ -451,18 +460,13 @@ static NSDictionary *wait_for_prompt_response(NSString *reqId, NSDictionary *met
     };
     NSError *jsonErr = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
-    if (!data) {
-        plog([NSString stringWithFormat:@"req=%@ json encode failed: %@", reqId, jsonErr.localizedDescription ?: @""]);
-        return @{@"action": @"cancel", @"reason": @"json_error"};
-    }
-    if (![data writeToFile:tmpPath options:0 error:&jsonErr]) {
+    if (!data || ![data writeToFile:tmpPath options:0 error:&jsonErr]) {
         plog([NSString stringWithFormat:@"req=%@ write failed: %@", reqId, jsonErr.localizedDescription ?: @""]);
         return @{@"action": @"cancel", @"reason": @"write_error"};
     }
     chmod(tmpPath.UTF8String, 0666);
     if (rename(tmpPath.UTF8String, reqPath.UTF8String) != 0) {
         unlink(tmpPath.UTF8String);
-        plog([NSString stringWithFormat:@"req=%@ rename failed", reqId]);
         return @{@"action": @"cancel", @"reason": @"rename_error"};
     }
 
@@ -473,13 +477,9 @@ static NSDictionary *wait_for_prompt_response(NSString *reqId, NSDictionary *met
             NSData *rdata = [NSData dataWithContentsOfFile:respPath];
             unlink(respPath.UTF8String);
             unlink(reqPath.UTF8String);
-            if (!rdata.length) {
-                return @{@"action": @"cancel", @"reason": @"empty_response"};
-            }
+            if (!rdata.length) return @{@"action": @"cancel", @"reason": @"empty_response"};
             id parsed = [NSJSONSerialization JSONObjectWithData:rdata options:0 error:nil];
-            if ([parsed isKindOfClass:[NSDictionary class]]) {
-                return (NSDictionary *)parsed;
-            }
+            if ([parsed isKindOfClass:[NSDictionary class]]) return (NSDictionary *)parsed;
             return @{@"action": @"cancel", @"reason": @"invalid_response"};
         }
         usleep(120000);
@@ -492,81 +492,51 @@ static NSDictionary *wait_for_prompt_response(NSString *reqId, NSDictionary *met
 
 static void run_authkit_async(NSDictionary *acctInfo, NSString *password, void (^done)(NSDictionary *results, NSError *error)) {
     dlopen("/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit", RTLD_LAZY);
-    /* Always prefer standard iOS AKAppleIDAuthenticationContext over macOS CommandLineContext! */
     Class ctxCls = NSClassFromString(@"AKAppleIDAuthenticationContext");
     if (!ctxCls) ctxCls = NSClassFromString(@"AKAppleIDAuthenticationCommandLineContext");
     Class ctlCls = NSClassFromString(@"AKAppleIDAuthenticationController");
     if (!ctxCls || !ctlCls) {
-        NSError *e = [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"AuthKit classes unavailable"}];
-        done(nil, e);
+        done(nil, [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"AuthKit unavailable"}]);
         return;
     }
     id ctx = [[ctxCls alloc] init];
     id ctl = [[ctlCls alloc] init];
-    if (!ctx || !ctl) {
-        NSError *e = [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"AuthKit alloc failed"}];
-        done(nil, e);
-        return;
-    }
     NSString *appleID = acctInfo[@"username"] ?: @"";
     NSString *altDSID = acctInfo[@"altDSID"];
     NSString *dsid = acctInfo[@"dsid"];
 
-    if (appleID.length && [ctx respondsToSelector:NSSelectorFromString(@"setUsername:")]) {
+    if (appleID.length && [ctx respondsToSelector:NSSelectorFromString(@"setUsername:")])
         ((void (*)(id, SEL, id))objc_msgSend)(ctx, NSSelectorFromString(@"setUsername:"), appleID);
-    }
-    if (altDSID.length && [ctx respondsToSelector:NSSelectorFromString(@"setAltDSID:")]) {
+    if (altDSID.length && [ctx respondsToSelector:NSSelectorFromString(@"setAltDSID:")])
         ((void (*)(id, SEL, id))objc_msgSend)(ctx, NSSelectorFromString(@"setAltDSID:"), altDSID);
-    }
-    if (dsid.length && [ctx respondsToSelector:NSSelectorFromString(@"setDSID:")]) {
+    if (dsid.length && [ctx respondsToSelector:NSSelectorFromString(@"setDSID:")])
         ((void (*)(id, SEL, id))objc_msgSend)(ctx, NSSelectorFromString(@"setDSID:"), dsid);
-    }
-    BOOL pwSet = NO;
     for (NSString *setter in @[@"_setPassword:", @"setPassword:", @"setRawPassword:"]) {
         SEL s = NSSelectorFromString(setter);
-        if ([ctx respondsToSelector:s]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(ctx, s, password);
-            pwSet = YES;
-            break;
-        }
+        if ([ctx respondsToSelector:s]) { ((void (*)(id, SEL, id))objc_msgSend)(ctx, s, password); break; }
     }
-    /* AKAppleIDAuthenticationContextServiceTypeStore = 2 */
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setServiceType:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setServiceType:")])
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(ctx, NSSelectorFromString(@"setServiceType:"), 2);
-    }
-    /* AKAppleIDAuthenticationTypePassword / standard silent auth = 2 */
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setAuthenticationType:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setAuthenticationType:")])
         ((void (*)(id, SEL, NSUInteger))objc_msgSend)(ctx, NSSelectorFromString(@"setAuthenticationType:"), 2);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setIsUsernameEditable:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setIsUsernameEditable:")])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setIsUsernameEditable:"), NO);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setShouldAllowAppleIDCreation:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setShouldAllowAppleIDCreation:")])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setShouldAllowAppleIDCreation:"), NO);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setShouldOfferSecurityUpgrade:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setShouldOfferSecurityUpgrade:")])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setShouldOfferSecurityUpgrade:"), NO);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setSupportsPiggybacking:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setSupportsPiggybacking:")])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setSupportsPiggybacking:"), NO);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setIsEphemeral:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setIsEphemeral:")])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setIsEphemeral:"), NO);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setShouldPreventInteractiveAuth:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setShouldPreventInteractiveAuth:")])
         ((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, NSSelectorFromString(@"setShouldPreventInteractiveAuth:"), YES);
-    }
-    if ([ctx respondsToSelector:NSSelectorFromString(@"setReason:")]) {
+    if ([ctx respondsToSelector:NSSelectorFromString(@"setReason:")])
         ((void (*)(id, SEL, id))objc_msgSend)(ctx, NSSelectorFromString(@"setReason:"), @"App Store purchase authorization");
-    }
-
-    plog([NSString stringWithFormat:@"AuthKit start cls=%s pwSet=%d hasAlt=%d hasDsid=%d",
-          class_getName(ctxCls), pwSet, altDSID.length > 0, dsid.length > 0]);
 
     SEL authSel = NSSelectorFromString(@"authenticateWithContext:completion:");
     if (![ctl respondsToSelector:authSel]) {
-        NSError *e = [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"authenticateWithContext:completion: missing"}];
-        done(nil, e);
+        done(nil, [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"authenticateWithContext missing"}]);
         return;
     }
 
@@ -574,9 +544,7 @@ static void run_authkit_async(NSDictionary *acctInfo, NSString *password, void (
     __block NSDictionary *outResults = nil;
     __block NSError *outError = nil;
     void (^completion)(id, NSError *) = ^(id results, NSError *error) {
-        if ([results isKindOfClass:[NSDictionary class]]) {
-            outResults = [(NSDictionary *)results copy];
-        }
+        if ([results isKindOfClass:[NSDictionary class]]) outResults = [(NSDictionary *)results copy];
         outError = error;
         dispatch_semaphore_signal(sem);
     };
@@ -584,8 +552,7 @@ static void run_authkit_async(NSDictionary *acctInfo, NSString *password, void (
 
     long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAuthKitTimeoutSec * NSEC_PER_SEC)));
     if (waitRes != 0) {
-        NSError *te = [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"AuthKit authentication timed out"}];
-        done(nil, te);
+        done(nil, [NSError errorWithDomain:kAMSErrorDomain code:kAMSErrorAuthFailed userInfo:@{NSLocalizedDescriptionKey: @"AuthKit timed out"}]);
         return;
     }
     done(outResults, outError);
@@ -593,7 +560,16 @@ static void run_authkit_async(NSDictionary *acctInfo, NSString *password, void (
 
 static id hook_sheet_perform(id self, SEL _cmd) {
     plog(@"AMSPaymentSheetTask.perform entered");
-    return orig_sheet_perform ? ((id (*)(id, SEL))orig_sheet_perform)(self, _cmd) : nil;
+    id p = orig_sheet_perform ? ((id (*)(id, SEL))orig_sheet_perform)(self, _cmd) : nil;
+    if (p && [p respondsToSelector:NSSelectorFromString(@"addFinishBlock:")]) {
+        void (^cb)(id, NSError *) = ^(id res, NSError *err) {
+            plog([NSString stringWithFormat:@"AMSPaymentSheetTask.perform finished res=%s err=%@:%ld",
+                  res ? class_getName(object_getClass(res)) : "(nil)",
+                  err.domain ?: @"nil", (long)err.code]);
+        };
+        ((void (*)(id, SEL, id))objc_msgSend)(p, NSSelectorFromString(@"addFinishBlock:"), cb);
+    }
+    return p;
 }
 
 static id hook_sheet_inproc(id self, SEL _cmd) {
@@ -602,7 +578,7 @@ static id hook_sheet_inproc(id self, SEL _cmd) {
 }
 
 static id hook_sheet_remote(id self, SEL _cmd) {
-    plog(@"AMSPaymentSheetTask._performRemoteTask entered -> redirecting to in-process hook path");
+    plog(@"AMSPaymentSheetTask._performRemoteTask entered -> redirecting to in-process");
     if (orig_sheet_inproc) {
         return ((id (*)(id, SEL))orig_sheet_inproc)(self, NSSelectorFromString(@"_performInProcessTask"));
     }
@@ -614,9 +590,7 @@ static void hook_will_finish(id self, SEL _cmd, id controller, id error) {
         plog(@"willFinishWithError suppressed (active intercepted prompt)");
         return;
     }
-    if (orig_will_finish) {
-        ((void (*)(id, SEL, id, id))orig_will_finish)(self, _cmd, controller, error);
-    }
+    if (orig_will_finish) ((void (*)(id, SEL, id, id))orig_will_finish)(self, _cmd, controller, error);
 }
 
 static void hook_did_finish(id self, SEL _cmd, id controller) {
@@ -624,33 +598,32 @@ static void hook_did_finish(id self, SEL _cmd, id controller) {
         plog(@"didFinish suppressed (active intercepted prompt)");
         return;
     }
-    if (orig_did_finish) {
-        ((void (*)(id, SEL, id))orig_did_finish)(self, _cmd, controller);
-    }
+    if (orig_did_finish) ((void (*)(id, SEL, id))orig_did_finish)(self, _cmd, controller);
 }
 
+/*
+ * _presentPaymentSheetWithPaymentRequest: returns AMSPromise<NSNumber *> (@YES = sheet presented).
+ * The ACTUAL purchase flow awaits self.paymentSheetPromise (AMSMutablePromise<AMSPaymentSheetResult *>),
+ * which is resolved by paymentAuthorizationControllerDidFinish: after _authorizePaymentWithAuthKitResults:.
+ */
 static id hook_present_sheet(id self, SEL _cmd, id request) {
-    (void)_cmd;
+    (void)_cmd; (void)request;
     Class promiseCls = NSClassFromString(@"AMSMutablePromise");
     if (!promiseCls) {
         plog(@"AMSMutablePromise missing; falling back to original");
         return orig_present_sheet ? ((id (*)(id, SEL, id))orig_present_sheet)(self, _cmd, request) : nil;
     }
-    id outPromise = [[promiseCls alloc] init];
-    if ([self respondsToSelector:NSSelectorFromString(@"setPaymentSheetPromise:")]) {
-        id curP = [self respondsToSelector:NSSelectorFromString(@"paymentSheetPromise")]
-            ? ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"paymentSheetPromise")) : nil;
-        if (!curP) {
-            ((void (*)(id, SEL, id))objc_msgSend)(self, NSSelectorFromString(@"setPaymentSheetPromise:"), outPromise);
-        }
+
+    /* Return @YES immediately for presentation status; self.paymentSheetPromise carries the actual sheet result! */
+    id presentPromise = [[promiseCls alloc] init];
+    if ([presentPromise respondsToSelector:NSSelectorFromString(@"finishWithResult:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(presentPromise, NSSelectorFromString(@"finishWithResult:"), @YES);
     }
 
-    id purchaseInfo = [self respondsToSelector:NSSelectorFromString(@"purchaseInfo")]
-        ? ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"purchaseInfo")) : nil;
-    id amsReq = [self respondsToSelector:NSSelectorFromString(@"request")]
-        ? ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"request")) : nil;
+    id purchaseInfo = obj_prop(self, @"purchaseInfo");
+    id amsReq = obj_prop(self, @"request");
+    id psPromise = obj_prop(self, @"paymentSheetPromise");
 
-    /* Retrieve dialog metadata from AMSPaymentSheetTask.request OR recent finance_init cache */
     NSDictionary *meta = amsReq ? objc_getAssociatedObject(amsReq, kDialogMetaKey) : nil;
     if (!meta) {
         pthread_mutex_lock(&g_state_mu);
@@ -679,35 +652,36 @@ static id hook_present_sheet(id self, SEL _cmd, id request) {
                        (unsigned long long)seq];
 
     atomic_fetch_add(&g_active_prompts, 1);
-    plog([NSString stringWithFormat:@"present_sheet req=%@ meta_title=%@ acct_ok=%d",
-          reqId, meta[@"title"], ![appleID isEqualToString:@"Apple 账户"]]);
+    plog([NSString stringWithFormat:@"present_sheet req=%@ meta_title=%@ psPromise=%p",
+          reqId, meta[@"title"], (__bridge void *)psPromise]);
 
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         g_async_queue = dispatch_queue_create("com.annibale.payfix.async", DISPATCH_QUEUE_CONCURRENT);
     });
 
-    /* Retain self strongly across the async sheet lifetime so ARC doesn't deallocate task mid-prompt! */
     id strongTask = self;
     dispatch_async(g_async_queue, ^{
         @autoreleasepool {
             NSDictionary *resp = wait_for_prompt_response(reqId, meta);
             NSString *action = [resp[@"action"] isKindOfClass:[NSString class]] ? resp[@"action"] : @"cancel";
+            id curPsPromise = obj_prop(strongTask, @"paymentSheetPromise");
             if (![action isEqualToString:@"confirm"]) {
                 plog([NSString stringWithFormat:@"req=%@ cancelled (%@)", reqId, resp[@"reason"] ?: @"user"]);
                 atomic_fetch_sub(&g_active_prompts, 1);
-                finish_promise_with_error(outPromise, kAMSErrorUserCancelled, @"User canceled payment authorization");
+                finish_promise_with_error(curPsPromise, kAMSErrorUserCancelled, @"User canceled payment authorization");
                 return;
             }
             NSString *pw = [resp[@"password"] isKindOfClass:[NSString class]] ? resp[@"password"] : @"";
             if (pw.length == 0) {
                 plog([NSString stringWithFormat:@"req=%@ empty password", reqId]);
                 atomic_fetch_sub(&g_active_prompts, 1);
-                finish_promise_with_error(outPromise, kAMSErrorAuthFailed, @"Empty Apple Account password");
+                finish_promise_with_error(curPsPromise, kAMSErrorAuthFailed, @"Empty Apple Account password");
                 return;
             }
             plog([NSString stringWithFormat:@"req=%@ confirmed (pw_len=%lu), starting AuthKit", reqId, (unsigned long)pw.length]);
             run_authkit_async(acctInfo, pw, ^(NSDictionary *results, NSError *error) {
+                id targetPromise = obj_prop(strongTask, @"paymentSheetPromise");
                 if (error || !results) {
                     NSError *under = error.userInfo[NSUnderlyingErrorKey];
                     plog([NSString stringWithFormat:@"req=%@ AuthKit failed domain=%@ code=%ld desc=%@ under=%@:%ld",
@@ -715,27 +689,41 @@ static id hook_present_sheet(id self, SEL _cmd, id request) {
                           error.localizedDescription ?: @"",
                           under.domain ?: @"", (long)under.code]);
                     atomic_fetch_sub(&g_active_prompts, 1);
-                    finish_promise_with_nserror(outPromise, error);
+                    finish_promise_with_nserror(targetPromise, error);
                     return;
                 }
-                NSArray *keys = [results.allKeys sortedArrayUsingSelector:@selector(compare:)];
-                plog([NSString stringWithFormat:@"req=%@ AuthKit OK keys=%@", reqId, [keys componentsJoinedByString:@","]]);
+                plog([NSString stringWithFormat:@"req=%@ AuthKit OK (keys=%lu), calling _authorizePaymentWithAuthKitResults:",
+                      reqId, (unsigned long)results.count]);
 
                 SEL authMethod = NSSelectorFromString(@"_authorizePaymentWithAuthKitResults:");
                 if (![strongTask respondsToSelector:authMethod]) {
-                    plog([NSString stringWithFormat:@"req=%@ _authorizePaymentWithAuthKitResults: missing, trying fallback", reqId]);
                     atomic_fetch_sub(&g_active_prompts, 1);
-                    bridge_promise(reqId, nil, outPromise, results);
+                    complete_payment_sheet_after_auth(reqId, strongTask, results);
                     return;
                 }
                 id authPromise = ((id (*)(id, SEL, id))objc_msgSend)(strongTask, authMethod, results);
-                atomic_fetch_sub(&g_active_prompts, 1);
-                bridge_promise(reqId, authPromise, outPromise, results);
+                if (authPromise && [authPromise respondsToSelector:NSSelectorFromString(@"addFinishBlock:")]) {
+                    void (^cb)(id, NSError *) = ^(id authRes, NSError *authErr) {
+                        plog([NSString stringWithFormat:@"req=%@ _authorizePayment finished res=%@ err=%@:%ld",
+                              reqId, authRes ? [authRes description] : @"nil",
+                              authErr.domain ?: @"nil", (long)authErr.code]);
+                        atomic_fetch_sub(&g_active_prompts, 1);
+                        if (authErr) {
+                            finish_promise_with_nserror(obj_prop(strongTask, @"paymentSheetPromise"), authErr);
+                        } else {
+                            complete_payment_sheet_after_auth(reqId, strongTask, results);
+                        }
+                    };
+                    ((void (*)(id, SEL, id))objc_msgSend)(authPromise, NSSelectorFromString(@"addFinishBlock:"), cb);
+                } else {
+                    atomic_fetch_sub(&g_active_prompts, 1);
+                    complete_payment_sheet_after_auth(reqId, strongTask, results);
+                }
             });
         }
     });
 
-    return outPromise;
+    return presentPromise;
 }
 
 static void install_hooks_if_ready(void) {
@@ -781,10 +769,10 @@ static void install_hooks_if_ready(void) {
     Method mDid = class_getInstanceMethod(sheetCls, NSSelectorFromString(@"paymentAuthorizationControllerDidFinish:"));
     if (mDid) orig_did_finish = method_setImplementation(mDid, (IMP)hook_did_finish);
 
-    plog([NSString stringWithFormat:@"hooks ready (enc=%d fin=%d finP=%d perf=%d in=%d rem=%d pres=%d)",
+    plog([NSString stringWithFormat:@"hooks ready (enc=%d fin=%d finP=%d perf=%d in=%d rem=%d pres=%d did=%d)",
           orig_encode_request != NULL, orig_finance_init != NULL, orig_finance_perform != NULL,
           orig_sheet_perform != NULL, orig_sheet_inproc != NULL, orig_sheet_remote != NULL,
-          orig_present_sheet != NULL]);
+          orig_present_sheet != NULL, orig_did_finish != NULL]);
 }
 
 static void on_image_added(const struct mach_header *mh, intptr_t slide) {
