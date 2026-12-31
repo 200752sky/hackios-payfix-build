@@ -45,7 +45,7 @@ static dispatch_queue_t g_async_queue = nil;
 static void plog(NSString *msg) {
     if (!msg.length) return;
     const char *proc = getprogname() ?: "?";
-    NSString *line = [NSString stringWithFormat:@"payfix-v4[%s]: %@\n", proc, msg];
+    NSString *line = [NSString stringWithFormat:@"payfix-v5[%s]: %@\n", proc, msg];
     const char *s = line.UTF8String;
     if (!s) return;
     size_t len = strlen(s);
@@ -247,11 +247,31 @@ static void finish_promise_with_nserror(id promise, NSError *err) {
     }
 }
 
+static void log_class_props_once(const char *tag, Class cls) {
+    if (!cls) return;
+    unsigned int count = 0;
+    objc_property_t *props = class_copyPropertyList(cls, &count);
+    NSMutableArray *names = [NSMutableArray array];
+    for (unsigned int i = 0; i < count; i++) {
+        const char *n = property_getName(props[i]);
+        if (n) [names addObject:[NSString stringWithUTF8String:n]];
+    }
+    if (props) free(props);
+    plog([NSString stringWithFormat:@"props[%s/%s] (%u): %@", tag, class_getName(cls), count, [names componentsJoinedByString:@","]]);
+}
+
 static id build_sheet_result(id state, NSDictionary *akResults) {
     Class resCls = NSClassFromString(@"AMSPaymentSheetResult");
     if (!resCls) return nil;
     id res = [[resCls alloc] init];
     if (!res) return nil;
+
+    static int loggedProps = 0;
+    if (!loggedProps) {
+        loggedProps = 1;
+        log_class_props_once("state", state ? object_getClass(state) : Nil);
+        log_class_props_once("result", resCls);
+    }
 
     NSString *pet = str_prop(state, @"passwordEquivalentToken");
     if (!pet.length) {
@@ -278,8 +298,12 @@ static id build_sheet_result(id state, NSDictionary *akResults) {
     if (delTok && [res respondsToSelector:NSSelectorFromString(@"setDelegateAuthenticateToken:")]) {
         ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setDelegateAuthenticateToken:"), delTok);
     }
-    plog([NSString stringWithFormat:@"built AMSPaymentSheetResult hasPET=%d hasSig=%d hasPTok=%d hasDel=%d",
-          pet.length > 0, sig != nil, ptok != nil, delTok != nil]);
+    id delRes = obj_prop(state, @"delegateAuthenticateResult");
+    if (delRes && [res respondsToSelector:NSSelectorFromString(@"setDelegateAuthenticateResult:")]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(res, NSSelectorFromString(@"setDelegateAuthenticateResult:"), delRes);
+    }
+    plog([NSString stringWithFormat:@"built AMSPaymentSheetResult hasPET=%d hasSig=%d hasPTok=%d hasDelTok=%d hasDelRes=%d",
+          pet.length > 0, sig != nil, ptok != nil, delTok != nil, delRes != nil]);
     return res;
 }
 
@@ -298,56 +322,23 @@ static void complete_payment_sheet_after_auth(NSString *reqId, id strongTask, NS
           stateErr ? [stateErr description] : @"nil",
           (__bridge void *)psPromise, finishedBefore]);
 
-    /* Ensure state reflects successful authorization before triggering didFinish so AMS does not treat it as cancel. */
-    if (state) {
-        if (!didAuth && [state respondsToSelector:NSSelectorFromString(@"setDidAuthorizePayment:")]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(state, NSSelectorFromString(@"setDidAuthorizePayment:"), YES);
-            didAuth = YES;
-            plog([NSString stringWithFormat:@"req=%@ set state.didAuthorizePayment=YES", reqId]);
-        }
-        if (!hasStatePET && [state respondsToSelector:NSSelectorFromString(@"setPasswordEquivalentToken:")]) {
-            for (NSString *k in @[@"AKPasswordEquivalentToken", @"AKAuthenticationPasswordEquivalentToken", @"AKPassword", @"AKRawPassword"]) {
-                id v = akResults[k];
-                if ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(state, NSSelectorFromString(@"setPasswordEquivalentToken:"), v);
-                    hasStatePET = YES;
-                    plog([NSString stringWithFormat:@"req=%@ populated state.passwordEquivalentToken from %@", reqId, k]);
-                    break;
-                }
-            }
-        }
+    if (finishedBefore || !psPromise) {
+        plog([NSString stringWithFormat:@"req=%@ psPromise already finished or nil", reqId]);
+        return;
     }
 
-    /* 1. Trigger stock dismissal completion handler (which reads self.state and resolves self.paymentSheetPromise!) */
-    if (!finishedBefore && orig_did_finish) {
-        plog([NSString stringWithFormat:@"req=%@ invoking orig paymentAuthorizationControllerDidFinish:", reqId]);
-        ((void (*)(id, SEL, id))orig_did_finish)(strongTask, NSSelectorFromString(@"paymentAuthorizationControllerDidFinish:"), nil);
-        usleep(250000);
-    }
-
-    BOOL finishedAfterDid = bool_prop(psPromise, @"isFinished");
-    plog([NSString stringWithFormat:@"req=%@ after orig_did_finish psPromise finished=%d", reqId, finishedAfterDid]);
-
-    /* 2. If still not finished, try _didDismissPaymentAuthorizationController: */
-    if (!finishedAfterDid && [strongTask respondsToSelector:NSSelectorFromString(@"_didDismissPaymentAuthorizationController:")]) {
-        plog([NSString stringWithFormat:@"req=%@ invoking _didDismissPaymentAuthorizationController:", reqId]);
-        ((void (*)(id, SEL, id))objc_msgSend)(strongTask, NSSelectorFromString(@"_didDismissPaymentAuthorizationController:"), nil);
-        usleep(250000);
-    }
-
-    BOOL finishedAfterDismiss = bool_prop(psPromise, @"isFinished");
-    plog([NSString stringWithFormat:@"req=%@ after _didDismiss psPromise finished=%d", reqId, finishedAfterDismiss]);
-
-    /* 3. Final guarantee: if paymentSheetPromise is STILL pending, build AMSPaymentSheetResult directly and finish it! */
-    if (!finishedAfterDismiss && psPromise) {
-        id sheetRes = build_sheet_result(state, akResults);
-        if (sheetRes && [psPromise respondsToSelector:NSSelectorFromString(@"finishWithResult:")]) {
-            plog([NSString stringWithFormat:@"req=%@ finishing psPromise directly with AMSPaymentSheetResult", reqId]);
-            ((void (*)(id, SEL, id))objc_msgSend)(psPromise, NSSelectorFromString(@"finishWithResult:"), sheetRes);
-        } else {
-            plog([NSString stringWithFormat:@"req=%@ failed to construct AMSPaymentSheetResult", reqId]);
-            finish_promise_with_error(psPromise, kAMSErrorAuthFailed, @"Failed to build payment sheet result");
-        }
+    /*
+     * Do NOT invoke orig paymentAuthorizationControllerDidFinish:(nil): on iOS 26.6.2
+     * passing nil controller triggers AMSErrorDomain:509 + appstored abort!
+     * Finish self.paymentSheetPromise directly with a populated AMSPaymentSheetResult.
+     */
+    id sheetRes = build_sheet_result(state, akResults);
+    if (sheetRes && [psPromise respondsToSelector:NSSelectorFromString(@"finishWithResult:")]) {
+        plog([NSString stringWithFormat:@"req=%@ finishing psPromise directly with AMSPaymentSheetResult", reqId]);
+        ((void (*)(id, SEL, id))objc_msgSend)(psPromise, NSSelectorFromString(@"finishWithResult:"), sheetRes);
+    } else {
+        plog([NSString stringWithFormat:@"req=%@ failed to construct AMSPaymentSheetResult", reqId]);
+        finish_promise_with_error(psPromise, kAMSErrorAuthFailed, @"Failed to build payment sheet result");
     }
 }
 
