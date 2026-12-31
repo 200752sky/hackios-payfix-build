@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <pthread.h>
+#import <stdatomic.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -23,7 +24,7 @@ static NSString *const kLogPath = @"/private/var/tmp/hakios_prompt.log";
 static const NSTimeInterval kStaleReqAgeSec = 180.0;
 static const NSTimeInterval kWatchdogSec = 190.0;
 
-static BOOL gShowing = NO;
+static atomic_int gShowing = 0;
 static BOOL gConfigured = NO;
 static NSString *gActiveReqId = nil;
 static NSDictionary *gActivePayload = nil;
@@ -31,16 +32,25 @@ static NSDate *gActiveStart = nil;
 static Class gAlertItemClass = Nil;
 
 static void prompt_log(const char *fmt, ...) {
-    int fd = open(kLogPath.UTF8String, O_WRONLY | O_APPEND | O_CREAT, 0666);
-    if (fd < 0) return;
-    fchmod(fd, 0666);
-    char buf[1024];
+    char body[960];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    int bn = vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
-    if (n > 0) (void)write(fd, buf, (size_t)n);
-    close(fd);
+    if (bn <= 0) return;
+
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf), "prompt-v3[SpringBoard]: %s", body);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+
+    (void)write(STDERR_FILENO, buf, (size_t)n);
+    int fd = open(kLogPath.UTF8String, O_WRONLY | O_APPEND | O_CREAT, 0666);
+    if (fd >= 0) {
+        fchmod(fd, 0666);
+        (void)write(fd, buf, (size_t)n);
+        close(fd);
+    }
 }
 
 static void ensure_queue_dir(void) {
@@ -70,10 +80,10 @@ static void write_json_response(NSString *reqId, NSString *action, NSString *pas
 
 static void reset_active_state(void) {
     gConfigured = NO;
-    gShowing = NO;
     gActiveReqId = nil;
     gActivePayload = nil;
     gActiveStart = nil;
+    atomic_store(&gShowing, 0);
 }
 
 static void dismiss_prompt_item(id item) {
@@ -89,6 +99,9 @@ static void dismiss_prompt_item(id item) {
     }
     reset_active_state();
 }
+
+static BOOL hak_yes(id self, SEL _cmd) { (void)self; (void)_cmd; return YES; }
+static BOOL hak_no(id self, SEL _cmd) { (void)self; (void)_cmd; return NO; }
 
 static void hak_configure(id self, SEL _cmd, BOOL locked, BOOL requirePasscode) {
     (void)_cmd; (void)locked; (void)requirePasscode;
@@ -168,6 +181,9 @@ static Class get_alert_item_class(void) {
         return Nil;
     }
     class_addMethod(cls, sel_registerName("configure:requirePasscodeForActions:"), (IMP)hak_configure, "v@:BB");
+    class_addMethod(cls, sel_registerName("shouldShowInLockScreen"), (IMP)hak_yes, "B@:");
+    class_addMethod(cls, sel_registerName("forcesModalAlertAppearance"), (IMP)hak_yes, "B@:");
+    class_addMethod(cls, sel_registerName("dismissOnLock"), (IMP)hak_no, "B@:");
     objc_registerClassPair(cls);
     gAlertItemClass = cls;
     return cls;
@@ -175,8 +191,8 @@ static Class get_alert_item_class(void) {
 
 static void present_request(NSString *reqId, NSDictionary *payload) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gShowing) return;
-        gShowing = YES;
+        int expected = 0;
+        if (!atomic_compare_exchange_strong(&gShowing, &expected, 1)) return;
         gConfigured = NO;
         gActiveReqId = [reqId copy];
         gActivePayload = [payload copy];
@@ -188,6 +204,7 @@ static void present_request(NSString *reqId, NSDictionary *payload) {
             ctl = [(id)NSClassFromString(@"SBAlertItemsController") sharedInstance];
         } @catch (NSException *e) {}
         if (!itemCls || !ctl) {
+            prompt_log("req=%s controller_missing itemCls=%d ctl=%d\n", reqId.UTF8String, itemCls != Nil, ctl != nil);
             write_json_response(reqId, @"cancel", nil, @"controller_missing");
             reset_active_state();
             return;
@@ -219,15 +236,16 @@ static void *prompt_thread(void *arg) {
     for (;;) {
         usleep(150000);
         @autoreleasepool {
-            if (gShowing) {
-                if (gActiveStart && [[NSDate date] timeIntervalSinceDate:gActiveStart] > kWatchdogSec) {
-                    NSString *rid = gActiveReqId;
-                    prompt_log("req=%s watchdog triggered, resetting gShowing\n", rid.UTF8String ?: "?");
-                    dispatch_async(dispatch_get_main_queue(), ^{
+            if (atomic_load(&gShowing)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (atomic_load(&gShowing) && gActiveStart &&
+                        [[NSDate date] timeIntervalSinceDate:gActiveStart] > kWatchdogSec) {
+                        NSString *rid = gActiveReqId;
+                        prompt_log("req=%s watchdog triggered, resetting\n", rid.UTF8String ?: "?");
                         write_json_response(rid, @"cancel", nil, @"watchdog");
                         reset_active_state();
-                    });
-                }
+                    }
+                });
                 continue;
             }
             NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:kQueueDir error:nil];
@@ -269,7 +287,7 @@ static void *prompt_thread(void *arg) {
 __attribute__((constructor))
 static void prompt_init(void) {
     ensure_queue_dir();
-    prompt_log("prompt-v2 init pid=%d (FIFO queue + watchdog)\n", getpid());
+    prompt_log("init pid=%d (FIFO queue + atomic state + watchdog)\n", getpid());
     pthread_t th;
     pthread_create(&th, NULL, prompt_thread, NULL);
 }

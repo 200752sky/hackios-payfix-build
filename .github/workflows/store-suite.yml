@@ -1,0 +1,111 @@
+name: build-store-suite
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/**"
+      - "anisette/inject_store26.m"
+      - ".github/workflows/store-suite.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Xcode / iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Generate libMobileGestalt.tbd stub for DYLD_INTERPOSE
+        run: |
+          mkdir -p "$RUNNER_TEMP/stubs"
+          cat > "$RUNNER_TEMP/stubs/libMobileGestalt.tbd" << 'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ arm64e-ios ]
+          install-name:    '/usr/lib/libMobileGestalt.dylib'
+          exports:
+            - targets:     [ arm64e-ios ]
+              symbols:
+                - _MGCopyAnswer
+                - _MGCopyAnswerWithError
+                - _MGGetBoolAnswer
+                - _MGGetSInt32Answer
+                - _MGGetSInt64Answer
+          ...
+          EOF
+
+      - name: Build arm64e libannibale-payfix.dylib (payfix-v3)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra \
+            -install_name /annibale/lib/libannibale-payfix.dylib \
+            -framework Foundation -lobjc \
+            tools/payfix/payfix.m \
+            -o libannibale-payfix.dylib
+          codesign -f -s - libannibale-payfix.dylib
+          codesign -v libannibale-payfix.dylib
+
+      - name: Build arm64e libannibale-prompt.dylib (prompt-v3)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra \
+            -install_name /annibale/lib/libannibale-prompt.dylib \
+            -framework Foundation -framework UIKit -lobjc \
+            tools/prompt/prompt.m \
+            -o libannibale-prompt.dylib
+          codesign -f -s - libannibale-prompt.dylib
+          codesign -v libannibale-prompt.dylib
+
+      - name: Build arm64e libannibale-fp26.dylib (APFS-safe installd FairPlay hook)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+            -Os -dynamiclib -Wall -Wextra \
+            -install_name /annibale/lib/libannibale-fp26.dylib \
+            -lobjc \
+            tools/fp26/inject_fp26_miro.c \
+            -o libannibale-fp26.dylib
+          codesign -f -s - libannibale-fp26.dylib
+          codesign -v libannibale-fp26.dylib
+
+      - name: Build arm64e libannibale-store26.dylib (with native DYLD_INTERPOSE)
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64e -isysroot "$SDK" -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -fblocks -dynamiclib -Wall -Wextra \
+            -install_name /annibale/lib/libannibale-store26.dylib \
+            -L"$RUNNER_TEMP/stubs" \
+            -framework Foundation -framework CoreFoundation -framework Security -lMobileGestalt -lobjc \
+            anisette/inject_store26.m \
+            -o libannibale-store26.dylib
+          codesign -f -s - libannibale-store26.dylib
+          codesign -v libannibale-store26.dylib
+
+      - name: Verify all 4 Mach-O dylibs (arm64e + chained fixups + codesign)
+        run: |
+          set -euo pipefail
+          mkdir -p out-dylibs
+          for f in libannibale-payfix.dylib libannibale-prompt.dylib libannibale-fp26.dylib libannibale-store26.dylib; do
+            echo "=== $f ==="
+            file "$f"
+            otool -l "$f" | grep -E "LC_DYLD_CHAINED_FIXUPS|LC_DYLD_EXPORTS_TRIE|LC_DYLD_INFO|LC_CODE_SIGNATURE|LC_ID_DYLIB" -A 2
+            sha256sum "$f"
+            cp "$f" out-dylibs/
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-suite-dylibs
+          path: out-dylibs/

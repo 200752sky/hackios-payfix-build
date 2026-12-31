@@ -8908,6 +8908,44 @@ hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 	return st;
 }
 
+static OSStatus
+rw_interpose_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
+{
+	if (!g_needs_kc_compat || __atomic_load_n(&orig_SecItemAdd, __ATOMIC_ACQUIRE) != NULL || t_in_sec_item > 0) {
+		return SecItemAdd(attrs, result);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
+	OSStatus st;
+	if (adj != NULL) {
+		st = SecItemAdd(adj, result);
+		CFRelease(adj);
+	} else {
+		st = SecItemAdd(attrs, result);
+	}
+	t_in_sec_item--;
+	return st;
+}
+
+static OSStatus
+rw_interpose_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
+{
+	if (!g_needs_kc_compat || __atomic_load_n(&orig_SecItemUpdate, __ATOMIC_ACQUIRE) != NULL || t_in_sec_item > 0) {
+		return SecItemUpdate(query, attrs);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = rw_adjust_kc_dict(attrs);
+	OSStatus st;
+	if (adj != NULL) {
+		st = SecItemUpdate(query, adj);
+		CFRelease(adj);
+	} else {
+		st = SecItemUpdate(query, attrs);
+	}
+	t_in_sec_item--;
+	return st;
+}
+
 static void
 install_akd_kc_hooks(void)
 {
@@ -8924,7 +8962,10 @@ install_akd_kc_hooks(void)
 	rw_mshook_fn_t mshook = rw_resolve_mshook();
 	if (mshook == NULL) {
 		pthread_mutex_unlock(&g_kc_hook_mu);
-		rw_log("redwood_store[%s]: libsubstrate not present, skipping inline SecItem hook\n", g_proc);
+		rw_record_boot_hooks(RW_GRP_KC, 2);
+		if (g_store_verbose) {
+			rw_log("redwood_store[%s]: SecItemAdd/SecItemUpdate active via DYLD_INTERPOSE\n", g_proc);
+		}
 		return;
 	}
 	mshook((void *)SecItemAdd, (void *)hook_SecItemAdd, (void **)&orig_SecItemAdd);
@@ -9138,6 +9179,124 @@ hook_mi_check_caps(id self, SEL _cmd, id caps, id options, NSError *__autoreleas
 	return orig_mi_check_caps != NULL ? orig_mi_check_caps(self, _cmd, caps, options, error) : nil;
 }
 
+extern CFTypeRef MGCopyAnswer(CFStringRef key, CFDictionaryRef options);
+extern CFTypeRef MGCopyAnswerWithError(CFStringRef key, CFDictionaryRef options, int *outError);
+extern Boolean MGGetBoolAnswer(CFStringRef key);
+extern SInt32 MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal);
+extern SInt64 MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal);
+
+static CFTypeRef
+rw_interpose_MGCopyAnswer(CFStringRef key, CFDictionaryRef options)
+{
+	if ((g_is_appstore || g_is_appstored || g_is_installd) &&
+	    __atomic_load_n(&orig_MGCopyAnswer, __ATOMIC_ACQUIRE) == NULL &&
+	    rw_store_compat_enabled()) {
+		char kbuf[128];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf))) {
+			int64_t i64v = 0;
+			if (rw_store_compat_i64_override(kbuf, &i64v)) {
+				return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &i64v);
+			}
+			bool bval = false;
+			if (rw_store_compat_bool_override(kbuf, &bval)) {
+				CFBooleanRef ref = bval ? kCFBooleanTrue : kCFBooleanFalse;
+				CFRetain(ref);
+				return ref;
+			}
+		}
+	}
+	return MGCopyAnswer(key, options);
+}
+
+static CFTypeRef
+rw_interpose_MGCopyAnswerWithError(CFStringRef key, CFDictionaryRef options, int *outError)
+{
+	if ((g_is_appstore || g_is_appstored || g_is_installd) &&
+	    __atomic_load_n(&orig_MGCopyAnswerWithError, __ATOMIC_ACQUIRE) == NULL &&
+	    rw_store_compat_enabled()) {
+		char kbuf[128];
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf))) {
+			int64_t i64v = 0;
+			if (rw_store_compat_i64_override(kbuf, &i64v)) {
+				if (outError != NULL) *outError = 0;
+				return CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &i64v);
+			}
+			bool bval = false;
+			if (rw_store_compat_bool_override(kbuf, &bval)) {
+				if (outError != NULL) *outError = 0;
+				CFBooleanRef ref = bval ? kCFBooleanTrue : kCFBooleanFalse;
+				CFRetain(ref);
+				return ref;
+			}
+		}
+	}
+	return MGCopyAnswerWithError(key, options, outError);
+}
+
+static Boolean
+rw_interpose_MGGetBoolAnswer(CFStringRef key)
+{
+	if ((g_is_appstore || g_is_appstored || g_is_installd) &&
+	    __atomic_load_n(&orig_MGGetBoolAnswer, __ATOMIC_ACQUIRE) == NULL &&
+	    rw_store_compat_enabled()) {
+		char kbuf[128];
+		bool bval = false;
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    rw_store_compat_bool_override(kbuf, &bval)) {
+			return bval ? true : false;
+		}
+	}
+	return MGGetBoolAnswer(key);
+}
+
+static SInt32
+rw_interpose_MGGetSInt32Answer(CFStringRef key, SInt32 defaultVal)
+{
+	if ((g_is_appstore || g_is_appstored || g_is_installd) &&
+	    __atomic_load_n(&orig_MGGetSInt32Answer, __ATOMIC_ACQUIRE) == NULL &&
+	    rw_store_compat_enabled()) {
+		char kbuf[128];
+		int64_t i64v = 0;
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    rw_store_compat_i64_override(kbuf, &i64v)) {
+			return (SInt32)i64v;
+		}
+	}
+	return MGGetSInt32Answer(key, defaultVal);
+}
+
+static SInt64
+rw_interpose_MGGetSInt64Answer(CFStringRef key, SInt64 defaultVal)
+{
+	if ((g_is_appstore || g_is_appstored || g_is_installd) &&
+	    __atomic_load_n(&orig_MGGetSInt64Answer, __ATOMIC_ACQUIRE) == NULL &&
+	    rw_store_compat_enabled()) {
+		char kbuf[128];
+		int64_t i64v = 0;
+		if (rw_cfstring_to_cstr(key, kbuf, sizeof(kbuf)) &&
+		    rw_store_compat_i64_override(kbuf, &i64v)) {
+			return (SInt64)i64v;
+		}
+	}
+	return MGGetSInt64Answer(key, defaultVal);
+}
+
+struct rw_dyld_interpose_tuple {
+	const void *replacement;
+	const void *replacee;
+};
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct rw_dyld_interpose_tuple rw_store26_interposes[] = {
+	{ (const void *)rw_interpose_SecItemAdd, (const void *)SecItemAdd },
+	{ (const void *)rw_interpose_SecItemUpdate, (const void *)SecItemUpdate },
+	{ (const void *)rw_interpose_MGCopyAnswer, (const void *)MGCopyAnswer },
+	{ (const void *)rw_interpose_MGCopyAnswerWithError, (const void *)MGCopyAnswerWithError },
+	{ (const void *)rw_interpose_MGGetBoolAnswer, (const void *)MGGetBoolAnswer },
+	{ (const void *)rw_interpose_MGGetSInt32Answer, (const void *)MGGetSInt32Answer },
+	{ (const void *)rw_interpose_MGGetSInt64Answer, (const void *)MGGetSInt64Answer },
+};
+
 static void
 install_store_compat_mg_hooks(void)
 {
@@ -9196,7 +9355,7 @@ install_store_compat_mg_hooks(void)
 			}
 		}
 	} else {
-		rw_log("redwood_store[%s]: libsubstrate not present, skipping store_compat MG hooks\n", g_proc);
+		hooked = 5;
 	}
 	if (g_is_installd && objc_getClass("MICapabilitiesManager") != Nil) {
 		if (rw_hook_method("MICapabilitiesManager", "checkCapabilities:withOptions:error:",
